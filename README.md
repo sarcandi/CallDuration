@@ -4,6 +4,8 @@ A lightweight [BetterDiscord](https://betterdiscord.app/) plugin that tracks the
 
 CallDuration is designed around reliability, minimalism, and maintainability.
 
+<img width="423" height="299" alt="image" src="https://github.com/user-attachments/assets/b18d4a98-adec-4f7f-8d96-adb50763f160" />
+
 ## Features
 
 - **Live session duration** — displays `In Voice` as `HH:MM:SS`.
