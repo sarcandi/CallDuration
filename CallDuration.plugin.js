@@ -6,7 +6,7 @@
  * @authorId 722797455111880726
  * @authorLink https://sarcandi.com
  * @website https://github.com/sarcandi/CallDuration
- * @source https://github.com/sarcandi/CallDuration/blob/main/CallDuration.plugin.js
+ * @source https://github.com/sarcandi/CallDuration/releases/latest/download/CallDuration.plugin.js
  */
 
 const TIMER_CLASS = "CallDuration-timer";
