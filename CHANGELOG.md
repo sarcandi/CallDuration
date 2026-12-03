@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2 - 2026-12-03
+
+### Fixed
+- Prevented persisted statistics from being overwritten when stored data uses an unsupported schema or cannot be read.
+- Aligned the live Today counter with accounting across local midnight and system-clock jumps, assigning ambiguous intervals to their ending local date.
+
 ## 1.0.1 - 2026-12-03
 
 ### Changed

@@ -1,12 +1,11 @@
 /**
  * @name CallDuration
  * @author SARCANDI
- * @version 1.0.1
+ * @version 1.0.2
  * @description Tracks voice channel session time and daily voice activity.
  * @authorId 722797455111880726
  * @authorLink https://sarcandi.com
- * @website https://github.com/sarcandi/CallDuration
- * @source https://github.com/sarcandi/CallDuration/releases/latest/download/CallDuration.plugin.js
+ * @source https://github.com/sarcandi/CallDuration
  */
 
 const TIMER_CLASS = "CallDuration-timer";
@@ -18,7 +17,7 @@ const SCHEMA_VERSION = 1;
 const GRACE_PERIOD = 60 * 1000;
 const UPDATE_INTERVAL = 500;
 const SAVE_INTERVAL = 15 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
+const WALL_CLOCK_TOLERANCE_MS = 100;
 
 const SEPARATOR = "\u2022";
 
@@ -262,7 +261,7 @@ module.exports = class CallDuration {
 
     reset() {
         this.started = false;
-        this.loaded = false;
+        this.dataLoadState = "unloaded";
 
         this.rtcStore = null;
         this.panelComponent = null;
@@ -292,6 +291,7 @@ module.exports = class CallDuration {
 
         // Last accounting checkpoint.
         this.lastPerf = null;
+        this.lastAccountingWall = null;
 
         // Disconnect grace period.
         this.disconnectDeadline = null;
@@ -336,8 +336,8 @@ module.exports = class CallDuration {
         }
 
         if (matches.length > 1) {
-            // The strict discriminator lives in the patch callback, so using
-            // the first match is safe; log candidates to allow narrowing later.
+            // This signature is not unique; confirm the target in Discord before
+            // adding a stronger discriminator based on internal component props.
             this.bd.Logger.warn(
                 `Voice panel filter matched ${matches.length} components, using the first one.`,
                 matches.map(match => String(match.render).slice(0, 120))
@@ -363,6 +363,7 @@ module.exports = class CallDuration {
     }
 
     loadData() {
+        this.dataLoadState = "unloaded";
         this.resetStatistics();
 
         let data;
@@ -370,27 +371,44 @@ module.exports = class CallDuration {
         try {
             data = this.bd.Data.load(DATA_KEY);
         } catch (error) {
-            // Not marked as loaded: saveData() will not overwrite stored data.
+            this.dataLoadState = "error";
             this.bd.Logger.error("Could not load saved data.", error);
             return;
         }
 
-        this.loaded = true;
+        if (data === null || data === undefined) {
+            this.dataLoadState = "empty";
+            return;
+        }
 
-        if (!data || typeof data !== "object") return;
+        if (typeof data !== "object" || Array.isArray(data)) {
+            this.dataLoadState = "incompatible";
+            this.bd.Logger.warn("Saved data has an unsupported structure; preserving it.");
+            return;
+        }
 
         // Older versions stored the schema number under "version".
         const schemaVersion = data.schemaVersion ?? data.version;
 
-        if (schemaVersion !== SCHEMA_VERSION) return;
+        if (schemaVersion !== SCHEMA_VERSION) {
+            this.dataLoadState = "incompatible";
+            this.bd.Logger.warn(
+                `Saved data schema ${schemaVersion ?? "unknown"} is not supported; preserving it.`
+            );
+            return;
+        }
 
+        this.dataLoadState = "loaded";
         const currentDate = getLocalDateKey();
+        const currentMidnight = new Date().setHours(0, 0, 0, 0);
+        const currentDayDuration =
+            getNextLocalMidnight(currentMidnight) - currentMidnight;
 
         if (
             data.todayDate === currentDate &&
             Number.isFinite(data.todayMs) &&
             data.todayMs >= 0 &&
-            data.todayMs <= DAY_MS
+            data.todayMs <= currentDayDuration
         ) {
             this.todayMs = data.todayMs;
         }
@@ -428,7 +446,9 @@ module.exports = class CallDuration {
     }
 
     saveData() {
-        if (!this.loaded) return;
+        if (this.dataLoadState !== "empty" && this.dataLoadState !== "loaded") {
+            return;
+        }
 
         const data = {
             schemaVersion: SCHEMA_VERSION,
@@ -455,32 +475,60 @@ module.exports = class CallDuration {
 
     getSessionElapsed(now = performance.now()) {
         if (this.activeSincePerf === null || this.lastPerf === null) {
-            return this.sessionAccumulatedMs;
+            return Math.max(0, this.sessionAccumulatedMs);
         }
 
-        return this.sessionAccumulatedMs +
-            Math.max(0, now - this.lastPerf);
+        const elapsed = Number.isFinite(now) && Number.isFinite(this.lastPerf)
+            ? Math.max(0, now - this.lastPerf)
+            : 0;
+
+        return Math.max(0, this.sessionAccumulatedMs) + elapsed;
     }
 
     getTodayElapsed(now = performance.now()) {
         if (this.activeSincePerf === null || this.lastPerf === null) {
-            return this.todayMs;
+            return Number.isFinite(this.todayMs) ? Math.max(0, this.todayMs) : 0;
         }
 
+        const nowWall = Date.now();
+        const currentDate = getLocalDateKey(nowWall);
+        const todayDateMatches = this.todayDate === currentDate;
+        const accountingDateMatches =
+            !Number.isFinite(this.lastAccountingWall) ||
+            getLocalDateKey(this.lastAccountingWall) === currentDate;
         const sessionElapsed = this.getSessionElapsed(now);
+        const monotonicInterval =
+            Number.isFinite(now) && Number.isFinite(this.lastPerf)
+                ? now - this.lastPerf
+                : NaN;
+        const wallInterval = nowWall - this.lastAccountingWall;
+        const wallClockMatches =
+            Number.isFinite(wallInterval) &&
+            Number.isFinite(monotonicInterval) &&
+            wallInterval > 0 &&
+            monotonicInterval > 0 &&
+            Math.abs(wallInterval - monotonicInterval) <= WALL_CLOCK_TOLERANCE_MS;
+        let elapsed = Number.isFinite(monotonicInterval)
+            ? Math.max(0, monotonicInterval)
+            : 0;
 
-        let todayElapsed;
-
-        // If midnight has passed before the next accounting tick,
-        // use only the time elapsed since the new local day began.
-        if (getLocalDateKey() !== this.todayDate) {
-            const midnight = new Date();
-            midnight.setHours(0, 0, 0, 0);
-
-            todayElapsed = Math.max(0, Date.now() - midnight.getTime());
-        } else {
-            todayElapsed = this.todayMs + Math.max(0, now - this.lastPerf);
+        if (
+            wallClockMatches &&
+            (!todayDateMatches || !accountingDateMatches)
+        ) {
+            const dayStart = new Date(nowWall);
+            dayStart.setHours(0, 0, 0, 0);
+            elapsed = Math.min(
+                elapsed,
+                Math.max(0, nowWall - dayStart.getTime())
+            );
         }
+
+        const todayElapsed =
+            (todayDateMatches && Number.isFinite(this.todayMs)
+                ? Math.max(0, this.todayMs)
+                : 0) +
+            elapsed;
 
         // Align the second transitions of "Today" with "In Voice":
         // whole seconds come from the Today value, the fraction from the session.
@@ -499,28 +547,58 @@ module.exports = class CallDuration {
 
         const nowPerf = performance.now();
         const nowWall = Date.now();
+        const delta = nowPerf - this.lastPerf;
 
-        const delta = Math.max(0, nowPerf - this.lastPerf);
+        if (!Number.isFinite(delta) || delta <= 0) {
+            if (delta === 0 && Number.isFinite(nowWall)) {
+                this.lastAccountingWall = nowWall;
+            }
 
-        if (delta <= 0) return;
+            return;
+        }
 
-        this.sessionAccumulatedMs += delta;
-        this.addTodayTime(nowWall - delta, nowWall, delta);
+        const wallStart = Number.isFinite(this.lastAccountingWall)
+            ? this.lastAccountingWall
+            : nowWall - delta;
+
+        this.sessionAccumulatedMs = Math.max(0, this.sessionAccumulatedMs) + delta;
+        this.addTodayTime(wallStart, nowWall, delta);
 
         // Move both checkpoints forward, otherwise
         // getSessionElapsed() would count accounted time twice.
         this.activeSincePerf = nowPerf;
         this.lastPerf = nowPerf;
+        this.lastAccountingWall = Number.isFinite(nowWall) ? nowWall : null;
     }
 
     addTodayTime(wallStart, wallEnd, duration) {
-        if (duration <= 0) return;
+        if (!Number.isFinite(duration) || duration <= 0) return;
 
         const wallSpan = wallEnd - wallStart;
+        const endDate = Number.isFinite(wallEnd)
+            ? getLocalDateKey(wallEnd)
+            : getLocalDateKey();
 
-        if (wallSpan <= 0) {
-            this.todayMs += duration;
+        if (
+            !Number.isFinite(wallSpan) ||
+            wallSpan <= 0 ||
+            Math.abs(wallSpan - duration) > WALL_CLOCK_TOLERANCE_MS
+        ) {
+            // A wall-clock jump has no recoverable boundary timing; assign the
+            // monotonic interval to its end date instead of inventing a split.
+            if (endDate !== this.todayDate) {
+                this.todayDate = endDate;
+                this.todayMs = 0;
+            }
+
+            this.todayMs =
+                (Number.isFinite(this.todayMs) ? Math.max(0, this.todayMs) : 0) +
+                duration;
             return;
+        }
+
+        if (!Number.isFinite(this.todayMs) || this.todayMs < 0) {
+            this.todayMs = 0;
         }
 
         let cursor = wallStart;
@@ -549,6 +627,15 @@ module.exports = class CallDuration {
 
             remainingDuration -= segmentDuration;
             cursor = segmentEnd;
+        }
+
+        if (remainingDuration > 0) {
+            if (endDate !== this.todayDate) {
+                this.todayDate = endDate;
+                this.todayMs = 0;
+            }
+
+            this.todayMs += remainingDuration;
         }
     }
 
@@ -645,6 +732,7 @@ module.exports = class CallDuration {
 
         this.activeSincePerf = performance.now();
         this.lastPerf = this.activeSincePerf;
+        this.lastAccountingWall = Date.now();
 
         this.saveData();
         this.startTicker();
@@ -657,6 +745,7 @@ module.exports = class CallDuration {
         this.disconnectDeadline = null;
         this.activeSincePerf = performance.now();
         this.lastPerf = this.activeSincePerf;
+        this.lastAccountingWall = Date.now();
 
         this.saveData();
         this.startTicker();
@@ -671,6 +760,7 @@ module.exports = class CallDuration {
 
         this.activeSincePerf = null;
         this.lastPerf = null;
+        this.lastAccountingWall = null;
 
         this.disconnectDeadline = Date.now() + GRACE_PERIOD;
 
@@ -688,6 +778,7 @@ module.exports = class CallDuration {
 
         this.activeSincePerf = null;
         this.lastPerf = null;
+        this.lastAccountingWall = null;
 
         this.disconnectDeadline = null;
 
@@ -891,7 +982,7 @@ module.exports = class CallDuration {
         this.bd.Patcher.unpatchAll();
         this.bd.DOM.removeStyle();
 
-        // No-op unless the data was loaded successfully.
+        // No-op unless storage was empty or loaded with a supported schema.
         this.saveData();
 
         // Mounted timers re-render to null immediately.
