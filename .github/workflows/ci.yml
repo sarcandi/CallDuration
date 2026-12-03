@@ -21,8 +21,78 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  detect_changes:
+    name: Detect plugin changes
+    runs-on: ubuntu-latest
+    outputs:
+      run_validation: ${{ steps.filter.outputs.run_validation }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$REF_TYPE" == "tag" ]]; then
+            echo "run_validation=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$PR_BASE"
+            head="$PR_HEAD"
+            range="$base...$head"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            base="$BEFORE"
+            head="$SHA"
+            range="$base..$head"
+          else
+            echo "run_validation=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "$base" || -z "$head" || "$base" =~ ^0+$ ]]; then
+            echo "Could not determine a complete change range; running validation."
+            echo "run_validation=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! changed_files="$(git diff --name-only "$range")"; then
+            echo "Could not inspect the change range; running validation."
+            echo "run_validation=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            if [[ "$file" == "CallDuration.plugin.js" ||
+                  "$file" == ".github/workflows/ci.yml" ||
+                  "$file" == tests/* ]]; then
+              echo "Relevant change detected: $file"
+              echo "run_validation=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$changed_files"
+
+          echo "No plugin or test changes detected; validation job will be skipped."
+          echo "run_validation=false" >> "$GITHUB_OUTPUT"
+
   validate:
     name: Validate BetterDiscord plugin
+    needs: detect_changes
+    if: needs.detect_changes.outputs.run_validation == 'true'
     runs-on: ubuntu-latest
 
     steps:
