@@ -28,6 +28,31 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Reject co-author trailers
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          violations=0
+
+          while IFS= read -r commit; do
+            message=$(git show -s --format=%B "$commit")
+
+            if grep -qiE '^[[:space:]]*Co-authored-by:' <<< "$message"; then
+              subject=$(git show -s --format=%s "$commit")
+              echo "::error::Co-authored-by trailer found in commit $commit: $subject"
+              violations=1
+            fi
+          done < <(git rev-list HEAD)
+
+          if [[ "$violations" -ne 0 ]]; then
+            exit 1
+          fi
+
+          echo "No Co-authored-by trailers found in commits reachable from HEAD."
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
