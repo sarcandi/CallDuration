@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  workflow_call:
+
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: call-duration-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate BetterDiscord plugin
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check JavaScript syntax
+        run: node --check CallDuration.plugin.js
+
+      - name: Run independent JavaScript tests
+        run: node tests/run-tests.js
+
+      - name: Validate plugin structure and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const file = "CallDuration.plugin.js";
+          const source = fs.readFileSync(file, "utf8");
+
+          function fail(message) {
+              console.error(`::error::${message}`);
+              process.exit(1);
+          }
+
+          const headerMatch = source.match(
+              /^\uFEFF?\s*(\/\*\*[\s\S]*?\*\/)/
+          );
+
+          if (!headerMatch) {
+              fail("Plugin metadata must be a JSDoc comment at the beginning of the file.");
+          }
+
+          const header = headerMatch[1];
+
+          for (const field of [
+              "name",
+              "author",
+              "description",
+              "version"
+          ]) {
+              const matches = [
+                  ...header.matchAll(
+                      new RegExp(
+                          `^\\s*\\*\\s*@${field}\\s+(.+?)\\s*$`,
+                          "gm"
+                      )
+                  )
+              ];
+
+              if (matches.length !== 1 || !matches[0][1].trim()) {
+                  fail(`Missing, empty or duplicated required metadata field: @${field}`);
+              }
+          }
+
+          const version = header.match(
+              /^\s*\*\s*@version\s+(\S+)\s*$/m
+          )?.[1];
+
+          if (
+              !version ||
+              !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)
+          ) {
+              fail(`Invalid plugin version: ${version ?? "missing"}`);
+          }
+
+          if (!/\bmodule\.exports\s*=/.test(source)) {
+              fail("Plugin must export its implementation through module.exports.");
+          }
+
+          for (const method of ["start", "stop"]) {
+              const pattern = new RegExp(
+                  `\\b${method}\\s*\\(\\s*\\)\\s*\\{`
+              );
+
+              if (!pattern.test(source)) {
+                  fail(`Required lifecycle method ${method}() was not found.`);
+              }
+          }
+
+          const childProcessPattern =
+              /(?:require\s*\(\s*|from\s*)["'](?:node:)?child_process["']/;
+
+          if (childProcessPattern.test(source)) {
+              fail("The child_process module is prohibited in BetterDiscord plugins.");
+          }
+
+          if (!/^[\w.-]+\.plugin\.js$/.test(file)) {
+              fail(`Invalid BetterDiscord plugin filename: ${file}`);
+          }
+
+          console.log("Plugin structure and metadata are valid.");
+          console.log(`Plugin version: ${version}`);
+          console.log("Required lifecycle methods: start(), stop()");
+          console.log("Export: module.exports");
+          console.log("Prohibited dependency check: passed.");
+          NODE
+
+      - name: Verify repository files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          required_files=(
+            "CallDuration.plugin.js"
+            "README.md"
+            "CHANGELOG.md"
+            "tests/run-tests.js"
+            "LICENSE"
+            ".github/workflows/ci.yml"
+            ".github/workflows/release.yml"
+            ".github/release.yml"
+            ".github/dependabot.yml"
+          )
+
+          for file in "${required_files[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing or empty file: $file"
+              exit 1
+            fi
+          done
+
+          echo "All required repository files exist."
+
+      - name: Verify addon file count
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t plugins < <(
+            find . -type f \
+              -name "*.plugin.js" \
+              -not -path "./.git/*"
+          )
+
+          if [[ "${#plugins[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one distributed plugin file, found ${#plugins[@]}."
+            printf '%s\n' "${plugins[@]}"
+            exit 1
+          fi
+
+          if [[ "${plugins[0]}" != "./CallDuration.plugin.js" ]]; then
+            echo "::error::Unexpected plugin file: ${plugins[0]}"
+            exit 1
+          fi
+
+          echo "Single-file addon structure verified."

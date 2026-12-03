@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a problem with CallDuration.
+title: "[Bug]: "
+labels:
+  - bug
+
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe the problem.
+      placeholder: What happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Discord
+        2. Join a voice channel
+        3. Observe the problem
+    validations:
+      required: true
+
+  - type: input
+    id: plugin-version
+    attributes:
+      label: CallDuration version
+      placeholder: 1.0.0
+    validations:
+      required: true
+
+  - type: input
+    id: discord-version
+    attributes:
+      label: Discord version
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console logs
+      description: Include relevant errors or logs.
+    validations:
+      required: false

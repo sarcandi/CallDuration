@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: call-duration-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate_tag:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check tag format
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag must use the exact format vMAJOR.MINOR.PATCH: $TAG"
+            exit 1
+          fi
+
+  validation:
+    name: Validate plugin
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - validate_tag
+      - validation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Validate version and prepare release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const source = fs.readFileSync("CallDuration.plugin.js", "utf8");
+          const versions = [
+              ...source.matchAll(/^\s*\*\s*@version\s+(\S+)\s*$/gm)
+          ].map(match => match[1]);
+
+          if (versions.length !== 1) {
+              throw new Error(
+                  `Expected exactly one @version field, found ${versions.length}.`
+              );
+          }
+
+          const tag = process.env.TAG;
+          if (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag)) {
+              throw new Error(`Invalid release tag: ${tag}`);
+          }
+
+          const tagVersion = tag.slice(1);
+          if (versions[0] !== tagVersion) {
+              throw new Error(
+                  `Tag version ${tagVersion} does not match plugin @version ${versions[0]}.`
+              );
+          }
+
+          const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
+          const lines = changelog.split(/\r?\n/);
+          const sectionStarts = [];
+
+          for (let index = 0; index < lines.length; index++) {
+              const line = lines[index];
+              const match = line.match(/^##\s+(\S+)(?:\s+-\s+.*)?\s*$/);
+              if (match?.[1] === tagVersion) {
+                  sectionStarts.push(index);
+              }
+          }
+
+          if (sectionStarts.length === 0) {
+              throw new Error(
+                  `CHANGELOG.md has no section for version ${tagVersion}.`
+              );
+          }
+
+          if (sectionStarts.length > 1) {
+              throw new Error(
+                  `CHANGELOG.md has multiple sections for version ${tagVersion}.`
+              );
+          }
+
+          const sectionStart = sectionStarts[0];
+          let sectionEnd = sectionStart + 1;
+          while (
+              sectionEnd < lines.length &&
+              !/^##\s+/.test(lines[sectionEnd])
+          ) {
+              sectionEnd++;
+          }
+
+          const notes = lines.slice(sectionStart + 1, sectionEnd).join("\n").trim();
+          if (!notes) {
+              throw new Error(
+                  `CHANGELOG.md section for version ${tagVersion} is empty.`
+              );
+          }
+
+          fs.writeFileSync(process.env.RUNNER_TEMP + "/release-notes.md", `${notes}\n`);
+          NODE
+
+      - name: Check for an existing GitHub Release
+        id: existing_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          release_tags="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[].tag_name')"
+
+          if grep -Fxq -- "$TAG" <<< "$release_tags"; then
+            echo "Release for $TAG already exists; leaving it unchanged."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        if: steps.existing_release.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          gh release create "$TAG" \
+            CallDuration.plugin.js \
+            --verify-tag \
+            --title "CallDuration $TAG" \
+            --notes-file "$NOTES_FILE"
