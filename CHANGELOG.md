@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 - 2026-12-03
+
+### Changed
+- Updated the plugin source URL to point to the latest stable GitHub Release.
+
 ## 1.0.0 - 2026-12-03
 
 ### Stable Release

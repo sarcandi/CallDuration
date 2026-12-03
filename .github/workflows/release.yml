@@ -155,5 +155,5 @@ jobs:
           gh release create "$TAG" \
             CallDuration.plugin.js \
             --verify-tag \
-            --title "CallDuration $TAG" \
+            --title "$TAG" \
             --notes-file "$NOTES_FILE"

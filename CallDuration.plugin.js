@@ -1,7 +1,7 @@
 /**
  * @name CallDuration
  * @author SARCANDI
- * @version 1.0.0
+ * @version 1.0.1
  * @description Tracks voice channel session time and daily voice activity.
  * @authorId 722797455111880726
  * @authorLink https://sarcandi.com
