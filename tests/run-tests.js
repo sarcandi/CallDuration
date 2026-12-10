@@ -54,6 +54,7 @@ const executable = source
     ) +
     "\nglobalThis.CallDurationTestApi = {" +
     " formatDuration, getLocalDateKey, getNextLocalMidnight," +
+    " getChannelIdFromRoute, findVoicePanelTarget, containsPortalElement," +
     " GRACE_PERIOD, TestCallDuration };";
 
 const context = {
@@ -116,6 +117,12 @@ function createPlugin(data, { readError = false } = {}) {
         }
     };
     plugin.mounted = new Set();
+    plugin.portals = new Map();
+    plugin.Timer = null;
+    plugin.TimerPortal = null;
+    plugin.disconnectTimeout = null;
+    plugin.midnightTimeout = null;
+    plugin.ticker = null;
     plugin.reset();
 
     return { plugin, writes, logs };
@@ -403,5 +410,357 @@ assert.equal(stoppedSession.sessionChannelId, "voice-1");
 assert.equal(stoppedSession.sessionAccumulatedMs, 17_000);
 assert.equal(stoppedSession.sessionWasActive, true, "stop preserves recovery state");
 assert.equal(pendingTimers.size, 0, "tests leave no active fake timers");
+
+assert.equal(
+    api.getChannelIdFromRoute("/channels/@me/123"),
+    "123",
+    "string routes expose the channel ID"
+);
+assert.equal(
+    api.getChannelIdFromRoute({ pathname: "/channels/456/789" }),
+    "789",
+    "location-like routes expose the channel ID"
+);
+assert.equal(
+    api.getChannelIdFromRoute({ path: "/channels/@me/321" }),
+    "321",
+    "path fields are accepted"
+);
+assert.equal(
+    api.getChannelIdFromRoute({ href: "/channels/@me/999" }),
+    null,
+    "href-only route objects are not trusted"
+);
+
+const isValidElement = value =>
+    value !== null &&
+    typeof value === "object" &&
+    value.props &&
+    typeof value.props === "object";
+
+const singleLink = {
+    $$typeof: "test.element",
+    props: {
+        children: { $$typeof: "test.element", props: { children: "Channel" } }
+    }
+};
+const singleTarget = api.findVoicePanelTarget(
+    { to: "/channels/@me/123", children: singleLink },
+    isValidElement
+);
+assert.equal(
+    singleTarget?.child,
+    singleLink,
+    "a single Link-like child is selected for the known A→E structure"
+);
+
+const unrelated = {
+    $$typeof: "test.element",
+    props: { children: { $$typeof: "test.element", props: { children: "Unrelated" } } }
+};
+const routeLink = {
+    $$typeof: "test.element",
+    props: {
+        to: "/channels/@me/123",
+        children: { $$typeof: "test.element", props: { children: "Channel" } }
+    }
+};
+const arrayTarget = api.findVoicePanelTarget(
+    { to: "/channels/@me/123", children: [unrelated, routeLink] },
+    isValidElement
+);
+assert.equal(
+    arrayTarget?.child,
+    routeLink,
+    "array children are matched by route instead of array position"
+);
+
+const ambiguousLinkA = {
+    $$typeof: "test.element",
+    props: { children: { $$typeof: "test.element", props: { children: "A" } } }
+};
+const ambiguousLinkB = {
+    $$typeof: "test.element",
+    props: { children: { $$typeof: "test.element", props: { children: "B" } } }
+};
+assert.equal(
+    api.findVoicePanelTarget(
+        { to: "/channels/@me/123", children: [ambiguousLinkA, ambiguousLinkB] },
+        isValidElement
+    ),
+    null,
+    "ambiguous arrays fail closed"
+);
+
+assert.equal(
+    api.findVoicePanelTarget(
+        { to: null, children: singleLink },
+        isValidElement
+    ),
+    null,
+    "an unknown route fails closed"
+);
+
+const missingPortal = createPlugin(null);
+missingPortal.plugin.bd.Webpack = {
+    getStore() {
+        return {
+            isConnected: () => false,
+            getChannelId: () => null,
+            addChangeListener() {},
+            removeChangeListener() {}
+        };
+    },
+    getModule() {
+        return [
+            {
+                $$typeof: Symbol.for("react.forward_ref"),
+                render: function render() {}
+            }
+        ];
+    }
+};
+missingPortal.plugin.bd.ReactDOM = {};
+assert.throws(
+    () => missingPortal.plugin.findModules(),
+    /ReactDOM\.createPortal/,
+    "missing Portal API fails startup before patching"
+);
+
+const portalKey = {
+    $$typeof: "test.element",
+    key: "CallDurationTimer",
+    props: {}
+};
+assert.equal(
+    api.containsPortalElement(portalKey, isValidElement),
+    true,
+    "the duplicate-Portal guard detects an existing timer"
+);
+
+function createElement(type, props, ...children) {
+    const elementProps = { ...(props || {}) };
+    if (children.length === 1) elementProps.children = children[0];
+    if (children.length > 1) elementProps.children = children;
+    if (children.length === 0 && !Object.prototype.hasOwnProperty.call(elementProps, "children")) {
+        elementProps.children = undefined;
+    }
+
+    return {
+        $$typeof: "test.element",
+        type,
+        key: props?.key ?? null,
+        props: elementProps
+    };
+}
+
+function cloneElement(original, props, ...children) {
+    const elementProps = { ...original.props, ...(props || {}) };
+    if (children.length === 1) elementProps.children = children[0];
+    if (children.length > 1) elementProps.children = children;
+
+    return {
+        ...original,
+        props: elementProps
+    };
+}
+
+function createPortalPatchPlugin() {
+    const { plugin } = createPlugin(null);
+    let patchCallback = null;
+
+    plugin.started = true;
+    plugin.loggedPatchError = false;
+    plugin.panelComponent = {};
+    plugin.rtcStore = {
+        isConnected: () => true,
+        getChannelId: () => "123",
+        addChangeListener() {},
+        removeChangeListener() {}
+    };
+    plugin.bd.React = {
+        createElement,
+        cloneElement,
+        isValidElement,
+        Fragment: "test.fragment",
+        useEffect: () => {},
+        useLayoutEffect: () => {},
+        useReducer: () => [null, () => {}],
+        useRef: () => ({ current: null }),
+        useState: value => [
+            typeof value === "function" ? value() : value,
+            () => {}
+        ]
+    };
+    plugin.bd.ReactDOM = {
+        createPortal: (child, host) => ({ portal: true, child, host })
+    };
+    plugin.bd.Patcher.before = (component, method, callback) => {
+        assert.equal(component, plugin.panelComponent);
+        assert.equal(method, "render");
+        patchCallback = callback;
+    };
+
+    plugin.patchVoicePanel();
+    assert.equal(typeof patchCallback, "function", "patchVoicePanel registers a render callback");
+
+    return { plugin, patchCallback };
+}
+
+const { patchCallback } = createPortalPatchPlugin();
+const nestedE = createElement("E", null, "Channel");
+const originalRouteLink = createElement("A", {
+    to: "/channels/@me/123",
+    "data-link-prop": "preserved"
+}, nestedE);
+const integrationUnrelated = createElement("X", { "data-unrelated": "preserved" }, "Other");
+const originalProps = {
+    to: "/channels/@me/123",
+    onContextMenu() {},
+    "data-panel-prop": "preserved",
+    children: [integrationUnrelated, originalRouteLink]
+};
+const patchArgs = [originalProps];
+patchCallback({}, patchArgs);
+
+const patchedProps = patchArgs[0];
+assert.equal(patchedProps.to, originalProps.to, "panel route props are preserved");
+assert.equal(patchedProps["data-panel-prop"], "preserved", "other panel props are preserved");
+assert.equal(Array.isArray(patchedProps.children), true, "array children remain an array");
+assert.equal(patchedProps.children[0], integrationUnrelated, "unrelated children are not replaced");
+
+const patchedRouteLink = patchedProps.children[1];
+assert.equal(patchedRouteLink.type, "A", "the route-bearing A element is replaced");
+assert.equal(patchedRouteLink.props.to, "/channels/@me/123", "A route is preserved");
+assert.equal(patchedRouteLink.props["data-link-prop"], "preserved", "A props are preserved");
+assert.equal(patchedRouteLink.props.children.length, 2, "A retains E and adds TimerPortal");
+assert.equal(patchedRouteLink.props.children[0], nestedE, "original nested E is preserved");
+assert.equal(patchedRouteLink.props.children[1].key, "CallDurationTimer", "TimerPortal uses the duplicate guard key");
+assert.equal(
+    patchedRouteLink.props.children.filter(
+        child => child?.key === "CallDurationTimer"
+    ).length,
+    1,
+    "exactly one TimerPortal is present after the first patch"
+);
+
+const secondPatchArgs = [patchedProps];
+patchCallback({}, secondPatchArgs);
+assert.equal(
+    secondPatchArgs[0],
+    patchedProps,
+    "a repeated patch leaves the same props object unchanged"
+);
+assert.equal(
+    secondPatchArgs[0].children[1].props.children.filter(
+        child => child?.key === "CallDurationTimer"
+    ).length,
+    1,
+    "a repeated patch does not add a duplicate TimerPortal"
+);
+
+const { patchCallback: scalarPatchCallback } = createPortalPatchPlugin();
+const scalarNestedE = createElement("E", null, "Channel");
+const scalarRouteLink = createElement("A", {
+    to: "/channels/@me/123",
+    "data-link-prop": "scalar-preserved",
+    title: "Voice channel"
+}, scalarNestedE);
+const scalarPanelProps = {
+    to: "/channels/@me/123",
+    onContextMenu() {},
+    "data-panel-prop": "scalar-preserved",
+    children: scalarRouteLink
+};
+const scalarPatchArgs = [scalarPanelProps];
+scalarPatchCallback({}, scalarPatchArgs);
+
+const scalarPatchedProps = scalarPatchArgs[0];
+assert.equal(
+    Array.isArray(scalarPatchedProps.children),
+    false,
+    "scalar children remain a single React element after patching"
+);
+assert.equal(scalarPatchedProps.children.type, "A", "the scalar A element remains the root child");
+assert.equal(
+    scalarPatchedProps.children.props["data-link-prop"],
+    "scalar-preserved",
+    "scalar A props are preserved"
+);
+assert.equal(
+    scalarPatchedProps.children.props.title,
+    "Voice channel",
+    "additional scalar A props are preserved"
+);
+assert.equal(
+    scalarPatchedProps.children.props.children[0],
+    scalarNestedE,
+    "the original scalar E child is preserved"
+);
+assert.equal(
+    scalarPatchedProps.children.props.children.filter(
+        child => child?.key === "CallDurationTimer"
+    ).length,
+    1,
+    "the scalar A contains exactly one TimerPortal"
+);
+
+const scalarSecondPatchArgs = [scalarPatchedProps];
+scalarPatchCallback({}, scalarSecondPatchArgs);
+assert.equal(
+    scalarSecondPatchArgs[0],
+    scalarPatchedProps,
+    "a repeated scalar patch leaves the existing props unchanged"
+);
+assert.equal(
+    scalarSecondPatchArgs[0].children.props.children.filter(
+        child => child?.key === "CallDurationTimer"
+    ).length,
+    1,
+    "repeated scalar patching does not duplicate TimerPortal"
+);
+
+const { patchCallback: ambiguousPatchCallback } = createPortalPatchPlugin();
+const ambiguousProps = {
+    to: "/channels/@me/123",
+    onContextMenu() {},
+    children: [
+        createElement("X", null, "A"),
+        createElement("Y", null, "B")
+    ]
+};
+const ambiguousArgs = [ambiguousProps];
+ambiguousPatchCallback({}, ambiguousArgs);
+assert.equal(
+    ambiguousArgs[0],
+    ambiguousProps,
+    "ambiguous panel structures are not modified"
+);
+
+const emptyLifecycle = createPlugin(null);
+emptyLifecycle.plugin.started = true;
+emptyLifecycle.plugin.bd.ReactDOM = {};
+emptyLifecycle.plugin.stop();
+assert.equal(pendingTimers.size, 0, "stop succeeds with no portal hosts");
+
+let hostRemoved = 0;
+const portalLifecycle = createPlugin(null);
+portalLifecycle.plugin.started = true;
+portalLifecycle.plugin.bd.ReactDOM = {};
+let refreshed = 0;
+portalLifecycle.plugin.portals.set(() => { refreshed += 1; }, {
+    remove() {
+        hostRemoved += 1;
+    }
+});
+portalLifecycle.plugin.stop();
+assert.equal(hostRemoved, 1, "stop removes a registered portal host");
+assert.equal(refreshed, 1, "stop notifies registered portal wrappers");
+portalLifecycle.plugin.stop();
+assert.equal(
+    hostRemoved,
+    2,
+    "repeated stop remains safe and removes the registered host again"
+);
 
 console.log("CallDuration independent tests passed.");
