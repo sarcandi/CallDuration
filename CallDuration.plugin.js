@@ -1,7 +1,7 @@
 /**
  * @name CallDuration
  * @author SARCANDI
- * @version 1.0.2
+ * @version 1.0.3
  * @description Tracks voice channel session time and daily voice activity.
  * @authorId 722797455111880726
  * @authorLink https://sarcandi.com
@@ -11,6 +11,7 @@
 const TIMER_CLASS = "CallDuration-timer";
 const WRAP_CLASS = "CallDuration-wrap";
 const TIMER_KEY = "CallDurationTimer";
+const HOST_CLASS = "CallDuration-portal-host";
 const DATA_KEY = "statistics";
 const SCHEMA_VERSION = 1;
 
@@ -113,6 +114,78 @@ function blockEvent(event) {
     event.stopPropagation();
 }
 
+// Discord's router may provide a string or a location-like object in `to`.
+// Accept only a channel route with an explicit channel ID; unknown shapes fail
+// closed instead of risking injection into an unrelated link.
+function getChannelIdFromRoute(to) {
+    let pathname = null;
+
+    if (typeof to === "string") {
+        pathname = to;
+    } else if (to && typeof to === "object") {
+        if (typeof to.pathname === "string") pathname = to.pathname;
+        else if (typeof to.path === "string") pathname = to.path;
+    }
+
+    if (typeof pathname !== "string") return null;
+
+    const match = pathname.match(/^\/channels\/(?:@me|\d+)\/(\d+)(?:[/?#]|$)/);
+    return match ? match[1] : null;
+}
+
+function containsPortalElement(node, isValidElement) {
+    if (Array.isArray(node)) {
+        return node.some(child => containsPortalElement(child, isValidElement));
+    }
+
+    if (!isValidElement(node)) return false;
+    if (node.key === TIMER_KEY) return true;
+
+    return containsPortalElement(node.props?.children, isValidElement);
+}
+
+function findVoicePanelTarget(props, isValidElement) {
+    const childNodes = Array.isArray(props?.children)
+        ? props.children
+        : [props?.children];
+
+    const routeChannelId = getChannelIdFromRoute(props?.to);
+    if (!routeChannelId) return null;
+
+    const validChildren = childNodes
+        .map((child, index) => ({ child, index }))
+        .filter(({ child }) => isValidElement(child));
+
+    if (validChildren.length === 0) return null;
+
+    // Prefer an explicitly route-bearing element. This avoids selecting an
+    // unrelated wrapper merely because it is the first valid React child.
+    for (const candidate of validChildren) {
+        if (getChannelIdFromRoute(candidate.child.props?.to) === routeChannelId) {
+            return candidate;
+        }
+    }
+
+    // Discord's known voice-panel shape is a single valid Link-like element
+    // (A) with nested content (E). When that is the only valid direct child,
+    // and it has nested valid content, it is the unambiguous target.
+    if (
+        validChildren.length === 1 &&
+        validChildren[0].child.props?.children != null &&
+        (
+            isValidElement(validChildren[0].child.props.children) ||
+            (
+                Array.isArray(validChildren[0].child.props.children) &&
+                validChildren[0].child.props.children.some(isValidElement)
+            )
+        )
+    ) {
+        return validChildren[0];
+    }
+
+    return null;
+}
+
 /**
  * Builds the timer components once per plugin instance.
  * TimerView is mounted only while there is something to show, so its
@@ -209,8 +282,11 @@ function createTimer(plugin) {
             {
                 ref: rootRef,
                 className: wrap ? `${TIMER_CLASS} ${WRAP_CLASS}` : TIMER_CLASS,
+                // The timer is portaled next to the link, but React events still
+                // bubble through the React tree into the link's handlers.
                 onClick: blockEvent,
-                onAuxClick: blockEvent
+                onAuxClick: blockEvent,
+                onContextMenu: blockEvent
             },
             createElement(
                 "div",
@@ -225,6 +301,7 @@ function createTimer(plugin) {
 
         useEffect(() => {
             plugin.mounted.add(forceUpdate);
+            plugin.refreshDay();
 
             return () => {
                 plugin.mounted.delete(forceUpdate);
@@ -233,9 +310,6 @@ function createTimer(plugin) {
 
         if (!plugin.started || plugin.activeSincePerf === null) return null;
 
-        // Roll the day over here too, so the value never depends on the ticker.
-        plugin.refreshDay();
-
         const strings = LOCALES[plugin.language] ?? LOCALES.en;
         const now = performance.now();
 
@@ -243,6 +317,76 @@ function createTimer(plugin) {
             currentText: `${strings.inVoice}: ${formatDuration(plugin.getSessionElapsed(now))}`,
             todayText: `${strings.today}: ${formatDuration(plugin.getTodayElapsed(now))}`
         });
+    };
+}
+
+/**
+ * Renders the timer outside the voice channel link.
+ *
+ * An invisible marker stays inside the patched panel (so the component can find
+ * its own <a>), while the timer is portaled into a host element placed right
+ * after that <a>. The host is owned by this component: it is created once per
+ * mount and removed on unmount.
+ */
+function createTimerPortal(plugin, Timer) {
+    const { createElement, Fragment, useEffect, useReducer, useRef, useState } = plugin.bd.React;
+    const { createPortal } = plugin.bd.ReactDOM;
+
+    const createHost = () => {
+        const host = document.createElement("div");
+        host.className = HOST_CLASS;
+        return host;
+    };
+
+    return function CallDurationPortal() {
+        const [, forceUpdate] = useReducer(value => value + 1, 0);
+        const [host] = useState(createHost);
+        const markerRef = useRef(null);
+
+        // Keep one lightweight update handle while this wrapper remains in
+        // Discord's React tree. stop() renders the wrapper as null and removes
+        // its host; retaining the handle allows start() to reactivate it without
+        // depending on an unrelated Discord render. The entry is released when
+        // Discord actually unmounts this wrapper.
+        useEffect(() => {
+            plugin.portals.set(forceUpdate, host);
+
+            return () => {
+                plugin.portals.delete(forceUpdate);
+                host.remove();
+            };
+        }, [host]);
+
+        // Discord can recreate the link during a parent render. Reconcile only
+        // when placement changed; layout effect avoids a visible post-paint move.
+        const usePlacementEffect = plugin.bd.React.useLayoutEffect || useEffect;
+        usePlacementEffect(() => {
+            const anchor = plugin.started ? markerRef.current?.closest("a") : null;
+            const parent = anchor?.parentElement;
+
+            if (!anchor || !parent) {
+                host.remove();
+                return;
+            }
+
+            if (host.parentNode !== parent || host.previousSibling !== anchor) {
+                anchor.after(host);
+            }
+        });
+
+        if (!plugin.started) return null;
+
+        return createElement(
+            Fragment,
+            null,
+            createElement("span", {
+                ref: markerRef,
+                hidden: true,
+                "aria-hidden": "true",
+                style: { display: "none" }
+            }),
+            createPortal(createElement(Timer), host)
+        );
     };
 }
 
@@ -255,6 +399,11 @@ module.exports = class CallDuration {
         // Maintained by mount/unmount, so it is not part of reset().
         this.mounted = new Set();
         this.Timer = null;
+
+        // Live Portal components: forceUpdate callback -> host element.
+        // Maintained by mount/unmount, so it is not part of reset().
+        this.portals = new Map();
+        this.TimerPortal = null;
 
         this.reset();
     }
@@ -321,6 +470,10 @@ module.exports = class CallDuration {
             }
         }
 
+        if (typeof this.bd.ReactDOM?.createPortal !== "function") {
+            throw new Error("ReactDOM.createPortal() is unavailable.");
+        }
+
         const matches = Webpack.getModule(
             module => {
                 if (module?.$$typeof?.toString() !== "Symbol(react.forward_ref)") return false;
@@ -335,12 +488,9 @@ module.exports = class CallDuration {
             throw new Error("Voice panel component was not found.");
         }
 
-        if (matches.length > 1) {
-            // This signature is not unique; confirm the target in Discord before
-            // adding a stronger discriminator based on internal component props.
-            this.bd.Logger.warn(
-                `Voice panel filter matched ${matches.length} components, using the first one.`,
-                matches.map(match => String(match.render).slice(0, 120))
+        if (matches.length !== 1) {
+            throw new Error(
+                `Voice panel component is ambiguous: expected 1 match, found ${matches.length}.`
             );
         }
 
@@ -685,6 +835,28 @@ module.exports = class CallDuration {
         for (const update of this.mounted) update();
     }
 
+    notifyPortals() {
+        const refresh = () => {
+            for (const update of [...this.portals.keys()]) update();
+        };
+
+        // stop() must remove the marker and unmount the visible Timer subtree
+        // before returning whenever ReactDOM exposes its supported flushSync API.
+        const flushSync = this.bd.ReactDOM?.flushSync;
+
+        if (typeof flushSync === "function") {
+            flushSync(refresh);
+        } else {
+            refresh();
+        }
+    }
+
+    // Removes every Portal host synchronously (used on stop); the Portal
+    // components then render null and unmount with the next panel render.
+    detachPortals() {
+        for (const host of this.portals.values()) host.remove();
+    }
+
     // Single timer: accounting, throttled saving and UI refresh.
     // Runs only while a session is active.
     startTicker() {
@@ -874,9 +1046,14 @@ module.exports = class CallDuration {
     }
 
     patchVoicePanel() {
-        const { createElement, isValidElement } = this.bd.React;
+        const { createElement, cloneElement, isValidElement } = this.bd.React;
+
+        if (typeof cloneElement !== "function") {
+            throw new Error("React.cloneElement() is unavailable.");
+        }
 
         this.Timer ??= createTimer(this);
+        this.TimerPortal ??= createTimerPortal(this, this.Timer);
 
         this.bd.Patcher.before(
             this.panelComponent,
@@ -887,42 +1064,57 @@ module.exports = class CallDuration {
 
                     if (
                         typeof props?.onContextMenu !== "function" ||
-                        !Array.isArray(props.children) ||
-                        props.children.length < 2 ||
-                        !isValidElement(props.children[1])
+                        typeof props?.to === "undefined"
                     ) {
                         return;
                     }
 
-                    if (
-                        props.children.some(
-                            child => isValidElement(child) && child.key === TIMER_KEY
-                        )
-                    ) {
-                        return;
-                    }
-
-                    // Only the panel of the voice channel we are connected to.
+                    // This component's route is supplied through `to`, not `href`.
+                    // Require an exact channel-ID match; unknown route shapes fail closed.
                     const channelId = this.getVoiceChannelId();
-
                     if (!channelId) return;
 
-                    if (
-                        typeof props.href === "string" &&
-                        !props.href.includes(channelId)
-                    ) {
+                    const routeChannelId = getChannelIdFromRoute(props.to);
+                    if (routeChannelId !== channelId) return;
+
+                    if (containsPortalElement(props.children, isValidElement)) return;
+
+                    const originalChildren = Array.isArray(props.children)
+                        ? [...props.children]
+                        : [props?.children];
+                    const target = findVoicePanelTarget(props, isValidElement);
+
+                    if (!target) {
+                        this.bd.Logger.warn(
+                            "Voice panel Link-like element could not be identified; timer was not injected."
+                        );
                         return;
                     }
 
-                    const children = [...props.children];
+                    const original = originalChildren[target.index];
+                    const nestedChildren = original.props?.children;
+                    const nextNestedChildren = nestedChildren == null
+                        ? []
+                        : Array.isArray(nestedChildren)
+                            ? [...nestedChildren]
+                            : [nestedChildren];
 
-                    children.splice(
-                        2,
-                        0,
-                        createElement(this.Timer, { key: TIMER_KEY })
+                    nextNestedChildren.push(
+                        createElement(this.TimerPortal, { key: TIMER_KEY })
                     );
 
-                    args[0] = { ...props, children };
+                    originalChildren[target.index] = cloneElement(
+                        original,
+                        null,
+                        ...nextNestedChildren
+                    );
+
+                    args[0] = {
+                        ...props,
+                        children: Array.isArray(props.children)
+                            ? originalChildren
+                            : originalChildren[0]
+                    };
                 } catch (error) {
                     if (!this.loggedPatchError) {
                         this.bd.Logger.error("Voice panel patch failed.", error);
@@ -953,6 +1145,9 @@ module.exports = class CallDuration {
 
             this.scheduleMidnight();
             this.syncVoiceState();
+
+            // Refresh any Portal wrappers still present in Discord's current tree.
+            this.notifyPortals();
 
             this.bd.Logger.info(`Started. Language: ${this.language}`);
         } catch (error) {
@@ -987,6 +1182,8 @@ module.exports = class CallDuration {
 
         // Mounted timers re-render to null immediately.
         this.started = false;
+        this.detachPortals();
+        this.notifyPortals();
         this.notifyMounted();
 
         this.reset();

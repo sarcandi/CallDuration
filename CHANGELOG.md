@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.3 - 2026-12-11
+
+### Fixed
+- Moved the timer outside the Discord voice-channel link by rendering a separate React Portal host.
+- Added a visible-marker and host-placement reconciliation so the timer remains next to the voice panel across Discord re-renders.
+- Preserved voice-panel route, children, and React props while adding the timer marker.
+- Expanded timer event blocking to cover click, auxiliary click, and context-menu events.
+- Added duplicate Portal protection and cleanup for Portal hosts on plugin shutdown.
+
 ## 1.0.2 - 2026-12-03
 
 ### Fixed
